@@ -1,0 +1,9 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: fin-kb-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - ./data/mongo:/data/db
