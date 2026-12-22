@@ -18,12 +18,11 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, config, db, ingest, llm, rag, storage, vectorstore
+from . import auth, config, db, ingest, llm, storage, vectorstore, workflow
 from .schemas import (
     DISCLAIMER,
     DOC_TYPES,
     FORMAT_RULES,
-    NOT_FOUND_ANSWER,
     SUPPORTED_EXTENSIONS,
     ChatRequest,
 )
@@ -158,50 +157,43 @@ def _chat_events(req: ChatRequest, user: Dict[str, Any]) -> Iterator[str]:
         except Exception as e:  # noqa: BLE001
             logger.warning("读取历史失败: %s", e)
 
-    yield _sse("status", {"stage": "retrieving", "message": "正在检索知识库…"})
+    # LangGraph 工作流：rewrite → retrieve → risk → generate → finalize（节点复用 rag.py 函数）
+    initial_state: Dict[str, Any] = {
+        "question": req.question,
+        "history": history,
+        "doc_types": req.doc_types or [],
+        "date_from": req.date_from or "",
+        "date_to": req.date_to or "",
+        "issuer": req.issuer or "",
+    }
+    final_state: Dict[str, Any] = dict(initial_state)
     try:
-        search_query, citations, risk_items = rag.prepare(
-            req.question,
-            history=history,
-            doc_types=req.doc_types,
-            date_from=req.date_from,
-            date_to=req.date_to,
-            issuer=req.issuer,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.exception("检索失败")
-        yield _sse("error", {"message": f"检索失败：{e}"})
-        return
-
-    pub_citations = rag.public_citations(citations)
-    public_risk = [
-        {k: r.get(k, "") for k in ("doc_id", "title", "section", "page", "snippet")} for r in risk_items
-    ]
-
-    from .prompts import looks_like_not_found, looks_like_refusal
-
-    # 即使没有检索到资料也调用 LLM：由系统提示词判断是“拒答投资建议类问题”还是“知识库中未找到”
-    yield _sse("status", {"stage": "generating", "message": "正在生成回答…"})
-    answer_parts: List[str] = []
-    try:
-        for delta in rag.generate_stream(req.question, citations):
-            answer_parts.append(delta)
-            yield _sse("token", {"text": delta})
-    except Exception as e:  # noqa: BLE001
-        logger.exception("生成失败")
-        if citations:
-            yield _sse("error", {"message": f"生成失败：{e}"})
+        for mode, data in workflow.get_workflow().stream(
+            initial_state, stream_mode=["custom", "updates"]
+        ):
+            if mode == "custom":
+                etype = data.get("type", "")
+                payload = {k: v for k, v in data.items() if k != "type"}
+                if etype == "error":
+                    yield _sse("error", payload)
+                    return
+                if etype in ("status", "token", "citations", "risk"):
+                    yield _sse(etype, payload)
+            elif mode == "updates":
+                for node_update in (data or {}).values():
+                    if isinstance(node_update, dict):
+                        final_state.update(node_update)
+        if final_state.get("error"):
             return
-        answer_parts = [NOT_FOUND_ANSWER]
-        yield _sse("token", {"text": NOT_FOUND_ANSWER})
-    answer = "".join(answer_parts).strip()
-    # 只保留回答正文中实际引用到的来源（避免出现回答里没用到的引用卡片）
-    used_citations = rag.filter_citations_by_answer(answer, pub_citations)
-    yield _sse("citations", {"citations": used_citations})
-    yield _sse("risk", {"risk_disclosure": public_risk})
-
-    refused = looks_like_refusal(answer)
-    not_found = (not refused) and looks_like_not_found(answer)
+        answer = final_state.get("answer", "")
+        used_citations = final_state.get("used_citations", [])
+        public_risk = final_state.get("public_risk", [])
+        refused = bool(final_state.get("refused"))
+        not_found = bool(final_state.get("not_found"))
+    except Exception as e:  # noqa: BLE001
+        logger.exception("问答工作流异常")
+        yield _sse("error", {"message": f"处理失败：{e}"})
+        return
 
     new_id = conv_id
     if db.is_available():

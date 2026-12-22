@@ -13,3 +13,4 @@ jieba>=0.42
 pymilvus[milvus-lite]==3.0.4
 milvus-lite==3.2.2
 minio>=7.2
+langgraph>=1.0

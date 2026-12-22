@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import time
 import warnings
 from pathlib import Path
 from typing import Any, Dict, List
@@ -277,7 +278,29 @@ def main() -> int:
         out_rows.append(row)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(out_rows, columns=columns).to_csv(output_path, index=False, encoding="utf-8-sig")
+    df = pd.DataFrame(out_rows, columns=columns)
+
+    def _write_csv(target: Path) -> bool:
+        try:
+            df.to_csv(target, index=False, encoding="utf-8-sig")
+            return True
+        except PermissionError:
+            return False
+
+    written_path = output_path
+    if not _write_csv(output_path):
+        # 目标文件被占用（常见于在 Excel/WPS 中打开着该文件）：等待后重试，仍失败则另存带时间戳的文件
+        for _ in range(6):
+            time.sleep(5)
+            if _write_csv(output_path):
+                break
+        else:
+            from datetime import datetime
+
+            written_path = output_path.with_name(f"{output_path.stem}_{datetime.now():%Y%m%d_%H%M%S}{output_path.suffix}")
+            if not _write_csv(written_path):
+                raise PermissionError(f"无法写入结果文件：{output_path}（请关闭占用该文件的程序后重试）")
+            print(f"[警告] {output_path} 被其他程序占用（可能正在 Excel/WPS 中打开），结果已另存为：{written_path}")
 
     print("\n========== 评测结果（均值） ==========")
     for key, col in METRIC_COLUMNS:
@@ -289,7 +312,7 @@ def main() -> int:
             f"[警告] 有 {all_zero}/{len(scores)} 条记录五项指标全部为 0，"
             "通常说明裁判模型调用失败（如 API 余额不足、限流或超时），请检查上方日志后重跑。"
         )
-    print(f"结果已保存：{output_path}")
+    print(f"结果已保存：{written_path}")
     return 0
 
 

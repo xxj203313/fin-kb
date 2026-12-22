@@ -53,6 +53,8 @@
 
 ## 3. 检索管线
 
+> 问答链路现由 `backend/app/workflow.py` 的 LangGraph `StateGraph` 编排（节点：rewrite → retrieve → risk → generate → finalize，节点内部直接复用 `rag.py` 现有函数，SSE 事件协议不变）；`rag.prepare()` / `rag.generate_stream()` 仍保留给评测脚本与命令行工具直接调用。
+
 ```
 用户问题（或改写后的问题）
         │

@@ -51,6 +51,18 @@ def _rerank_text(chunk: Dict[str, Any]) -> str:
     return f"《{head}》\n{text}" if head else text
 
 
+def _rerank_query(query: str) -> str:
+    """重排输入使用“核心问题”：去掉问题开头的“公司名称：XXX，/公司全称：XXX，”等前缀。
+
+    文档语境已经通过每块的《标题｜章节》前缀提供给重排模型；问题里再重复公司名会让
+    所有含公司名的块（封面、释义、股东名册等）都显得相关，稀释真正命中数据块的排序。
+    """
+    import re as _re
+
+    core = _re.sub(r"^\s*(?:公司名称|公司全称|企业名称|公司)[：:]\s*[^，,。；;]+[，,、]\s*", "", query or "")
+    return core.strip() or query
+
+
 def generate_hypothetical_document(question: str) -> str:
     """HyDE：让 LLM 生成一段假设性回答（假想文档），用于向量检索。失败返回空字符串。"""
     if not config.llm_configured():
@@ -142,28 +154,40 @@ def retrieve(
     if not candidates:
         return []
     docs_text = [_rerank_text(c) for c in candidates]
-    reranked = llm.rerank(query, docs_text, config.RERANK_TOP_N)
-    if reranked is not None:
+    rerank_q = _rerank_query(query)
+    # 对所有候选重排打分（而不是只取前 N），以便：
+    # 1) 取分数最高且 ≥ RERANK_MIN_SCORE 的前 RERANK_TOP_N 个；
+    # 2) 对 RRF 保底块也要求分数与 Top1 接近，避免低相关块混入上下文。
+    reranked_full = llm.rerank(rerank_q, docs_text, len(candidates))
+    if reranked_full is not None:
+        score_by_index = {r["index"]: r["relevance_score"] for r in reranked_full}
+        ranked = sorted(reranked_full, key=lambda x: x["relevance_score"], reverse=True)
         out: List[Dict[str, Any]] = []
         seen = set()
-        for r in reranked:
+        for r in ranked:
             idx = r["index"]
             if idx < 0 or idx >= len(candidates):
                 continue
             if r["relevance_score"] < config.RERANK_MIN_SCORE:
                 continue
+            if len(out) >= config.RERANK_TOP_N:
+                break
             item = dict(candidates[idx])
             item["relevance_score"] = r["relevance_score"]
             out.append(item)
             seen.add(candidates[idx].get("id"))
-        # 保底：重排有命中结果时，额外保留 RRF 前 2 名（若尚未入选）；
+        # 保底：重排有命中结果时，额外保留 RRF 前 2 名（若尚未入选且重排分数与 Top1 接近）；
         # 若重排全部低于阈值则视为未找到，不做保底。
         if out:
-            for c in candidates[:2]:
+            top_score = out[0]["relevance_score"]
+            for pos, c in enumerate(candidates[:2]):
                 if c.get("id") in seen:
                     continue
+                sc = score_by_index.get(pos)
+                if sc is None or sc < max(config.RERANK_MIN_SCORE, 0.5 * top_score):
+                    continue
                 item = dict(c)
-                item["relevance_score"] = None
+                item["relevance_score"] = sc
                 item["rrf_kept"] = True
                 out.append(item)
                 seen.add(c.get("id"))
@@ -175,9 +199,21 @@ def retrieve(
     return fallback
 
 
+def _table_header_key(text: str) -> str:
+    """取表格块的表头行（第一行以 | 开头的文字），用于判断两个块是否属于同一张表。"""
+    for ln in (text or "").splitlines():
+        if ln.strip().startswith("|"):
+            return "".join(ln.split())
+    return ""
+
+
 def expand_table_chunks(chunks: List[Dict[str, Any]], limit: int = 8) -> List[Dict[str, Any]]:
     """对表格块做邻块扩展：同文档同页、chunk_index 相邻的表格块可能是同一张表的续块，一并带入。
-    同时，若同页相邻块是图片块（文档配图），也一并带入，让回答能够展示图片链接。"""
+    同时，若同页相邻块是图片块（文档配图），也一并带入，让回答能够展示图片链接。
+
+    只带出“同一张表”的续块：相邻表格块的表头行必须与命中块一致；
+    同一页上其它表格（如表头不同）不会被带入，避免稀释检索精度。
+    """
     if not chunks:
         return chunks
     existing = {c.get("id") for c in chunks}
@@ -188,9 +224,14 @@ def expand_table_chunks(chunks: List[Dict[str, Any]], limit: int = 8) -> List[Di
         doc_id = c.get("doc_id") or ""
         idx = int(c.get("chunk_index", 0) or 0)
         page = int(c.get("page", 0) or 0)
+        cur_header = _table_header_key(c.get("text", "")) if c.get("kind") == "table" else ""
         for r in vectorstore.query_by_doc_page(doc_id, page, idx, delta=1):
             if r.get("kind") not in ("table", "image"):
                 continue
+            if r.get("kind") == "table":
+                # 只有表头相同的相邻表格块才视为同一张表的续块
+                if not cur_header or _table_header_key(r.get("text", "")) != cur_header:
+                    continue
             cid = vectorstore.make_chunk_id(r["doc_id"], r["chunk_index"])
             if cid in existing:
                 continue

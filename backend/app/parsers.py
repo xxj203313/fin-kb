@@ -194,6 +194,162 @@ def _empty_doc(title: str = "") -> Dict[str, Any]:
     return {"title": title, "date": "", "issuer": "", "elements": [], "quality": {}}
 
 
+def _norm_cell(value: Any) -> str:
+    return re.sub(r"\s+", "", "" if value is None else str(value))
+
+
+def _pdf_table_rows(table) -> Optional[List[List[str]]]:
+    """按单元格几何位置重建 PDF 表格（合并跨行/跨列的表头、去掉空列）。
+
+    PyMuPDF 的 table.extract() 对多层表头的表格会按物理网格输出大量空单元格
+    （例如 18 列中有 12 列为空），Markdown 表格噪音大、不利于检索。
+    这里改为：
+    - 以文字单元格最多的行作为“数据行”样本，用这些行的单元格边界推出列；
+    - 数据行之前的行按水平覆盖范围归入各列并拼接为列名；
+    - 数据行按单元格中心点归入对应列。
+    重建结果若丢失了原 extract() 的任何文字、表头异常长或结构无法识别，返回 None，
+    由调用方回退到原始 extract() 结果。
+    """
+    try:
+        raw_rows = table.extract() or []
+        cells_rows = [list(getattr(r, "cells", None) or []) for r in table.rows]
+    except Exception:  # noqa: BLE001
+        return None
+    if not raw_rows or not cells_rows:
+        return None
+
+    def cell_text(v: Any) -> str:
+        if v is None:
+            return ""
+        return re.sub(r"[ \t]+", " ", str(v).replace("\r", "")).strip()
+
+    old_rows = [[cell_text(c) for c in (r or [])] for r in raw_rows]
+    n = min(len(raw_rows), len(cells_rows))
+    raw_rows = raw_rows[:n]
+    cells_rows = cells_rows[:n]
+    texts = [[cell_text(v) for v in (raw_rows[i] or [])] for i in range(n)]
+    if any(len(cells_rows[i]) != len(texts[i]) for i in range(n)):
+        return None
+
+    counts = [sum(1 for t in row if _norm_cell(t)) for row in texts]
+    max_count = max(counts) if counts else 0
+    if max_count == 0:
+        return None
+    data_idxs = [i for i, c in enumerate(counts) if c == max_count]
+    first_data = data_idxs[0]
+
+    xs: List[float] = []
+    for i in data_idxs:
+        for cb in cells_rows[i]:
+            if cb is not None:
+                xs.extend([float(cb[0]), float(cb[2])])
+    if not xs:
+        return None
+    xs.sort()
+    bounds: List[float] = []
+    for x in xs:
+        if not bounds or abs(x - bounds[-1]) > 1.5:
+            bounds.append(x)
+    cols = [(bounds[j], bounds[j + 1]) for j in range(len(bounds) - 1)]
+    # 合并过窄的列（表格竖线常形成 5pt 左右的细列）
+    merged: List[Tuple[float, float]] = []
+    for a, b in cols:
+        if merged and (b - a) < 6:
+            merged[-1] = (merged[-1][0], b)
+        elif merged and (merged[-1][1] - merged[-1][0]) < 6:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    cols = merged
+    if not cols:
+        return None
+
+    def col_for(cb: Tuple[float, float, float, float], mode: str) -> List[int]:
+        x0, x1 = float(cb[0]), float(cb[2])
+        cx = (x0 + x1) / 2
+        if mode == "body":
+            for j, (a, b) in enumerate(cols):
+                if a - 0.5 <= cx <= b + 0.5:
+                    return [j]
+            nearest = min((abs(cx - (a + b) / 2), j) for j, (a, b) in enumerate(cols))
+            return [nearest[1]]
+        hits: List[int] = []
+        for j, (a, b) in enumerate(cols):
+            width = max(b - a, 0.1)
+            inter = min(x1, b) - max(x0, a)
+            if inter > 0 and inter / width >= 0.5:
+                hits.append(j)
+        return hits or col_for(cb, "body")
+
+    header_parts: List[List[str]] = [[] for _ in cols]
+    for i in range(first_data):
+        for cb, t in zip(cells_rows[i], texts[i]):
+            if cb is None or not _norm_cell(t):
+                continue
+            for j in col_for(cb, "header"):
+                header_parts[j].append(_norm_cell(t))
+    if first_data == 0:
+        header = [""] * len(cols)
+        for cb, t in zip(cells_rows[0], texts[0]):
+            if cb is None or not _norm_cell(t):
+                continue
+            for j in col_for(cb, "body"):
+                header[j] += _norm_cell(t)
+        body_start = 1
+    else:
+        header = ["".join(p) for p in header_parts]
+        body_start = first_data
+    if any(len(h) > 24 for h in header):
+        return None
+
+    out_rows: List[List[str]] = []
+    for i in range(body_start, n):
+        row = [""] * len(cols)
+        for cb, t in zip(cells_rows[i], texts[i]):
+            if cb is None or not cell_text(t):
+                continue
+            j = col_for(cb, "body")[0]
+            v = re.sub(r"\s*\n\s*", "", t)
+            v = re.sub(r"\s+", " ", v).strip()
+            row[j] = f"{row[j]} {v}".strip() if row[j] else v
+        if any(row):
+            out_rows.append(row)
+    if not out_rows:
+        return None
+
+    new_rows = [header] + out_rows
+    # 内容保全校验：原 extract() 中的每段文字都应出现在重建结果中
+    old_tokens = [_norm_cell(c) for r in old_rows for c in r if _norm_cell(c)]
+    new_joined = "".join(_norm_cell(c) for r in new_rows for c in r)
+    if any(tok not in new_joined for tok in old_tokens):
+        return None
+    return new_rows
+
+
+def _table_caption(blocks: List[Tuple], table_top: float, max_gap: float = 45.0) -> str:
+    """取表格上方最近的、像标题的一行文字作为表名（如“1、利润构成”“按产品分类分析”）。"""
+    cands: List[Tuple[float, str]] = []
+    for b in blocks:
+        text = b[4] or ""
+        if not text.strip():
+            continue
+        gap = table_top - b[3]
+        if -2 <= gap <= max_gap:
+            cands.append((gap, text))
+    cands.sort(key=lambda x: x[0])
+    for _, text in cands:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            if not (2 <= len(ln) <= 30):
+                continue
+            if "单位" in ln or "适用" in ln:
+                continue
+            if re.fullmatch(r"[\d\W_]+", ln) or ln.endswith("。"):
+                continue
+            return re.sub(r"\s+", " ", ln)
+    return ""
+
+
 # ---------------- PDF ----------------
 
 def _toc_page_map(doc) -> Dict[int, str]:
@@ -314,9 +470,11 @@ def parse_pdf(path: str) -> Dict[str, Any]:
             section = page_map.get(page_no, "")
             h = page.rect.height
             w = page.rect.width
-            page_images = _pdf_page_images(doc, page, seen_images)
+            # 封面页（第 1 页）的图片多为 logo/封面图，不提取，避免图片链接混入正文块干扰检索
+            page_images = [] if page_no == 1 else _pdf_page_images(doc, page, seen_images)
 
             # 1) 表格
+            blocks = page.get_text("blocks")
             table_rects: List[Tuple[float, float, float, float]] = []
             try:
                 tf = page.find_tables()
@@ -329,13 +487,16 @@ def parse_pdf(path: str) -> Dict[str, Any]:
                     rows = t.extract()
                 except Exception:  # noqa: BLE001
                     continue
-                md = _table_to_markdown(rows)
+                # 优先按单元格几何重建（多层表头合并、去空列）；失败时回退原始 extract()
+                rebuilt = _pdf_table_rows(t)
+                md = _table_to_markdown(rebuilt if rebuilt else rows)
                 if md and md.count("\n") >= 1:
-                    elements.append({"kind": "table", "text": md, "section": section, "page": page_no})
+                    caption = _table_caption(blocks, float(t.bbox[1]))
+                    table_text = f"{caption}\n{md}" if caption else md
+                    elements.append({"kind": "table", "text": table_text, "section": section, "page": page_no})
                     table_rects.append(tuple(t.bbox))
 
             # 2) 正文块
-            blocks = page.get_text("blocks")
             page_lines: List[str] = []
             for b in blocks:
                 x0, y0, x1, y1, text = b[0], b[1], b[2], b[3], b[4]
